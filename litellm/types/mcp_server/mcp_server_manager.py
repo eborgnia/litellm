@@ -338,6 +338,9 @@ class MCPServer(LiteLLMBaseModel):
     # forwarded; see ``client_meta_for_upstream``.
     forward_client_meta: bool = False
     dcr_bridge: bool | None = None
+    upstream_resource_metadata_url: str | None = Field(default=None, exclude=True)
+    use_litellm_resource_url: bool = Field(default=False, exclude=True)
+    resource_metadata_cache_ttl_seconds: int | None = Field(default=None, exclude=True)
     accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
     accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)
     required_scopes: tuple[str, ...] = Field(default_factory=tuple)

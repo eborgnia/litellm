@@ -386,6 +386,8 @@ def _requires_oauth_discovery(
     use_issuer_anchor: bool,
     server: MCPServer,
 ) -> bool:
+    if server.upstream_resource_metadata_url is not None:
+        return False
     return _has_oauth_discovery_source(server_url, use_issuer_anchor) and oauth_endpoints_unresolved(server)
 
 
@@ -467,6 +469,9 @@ class MCPServerConfig(TypedDict, total=False):
     token_endpoint_auth_method: MCPTokenEndpointAuthMethod
     scopes: str | Sequence[str]
     dcr_bridge: object
+    upstream_resource_metadata_url: ReadOnly[str]
+    use_litellm_resource_url: ReadOnly[bool]
+    resource_metadata_cache_ttl_seconds: ReadOnly[int]
     accepted_audiences: ReadOnly[_StringList]
     accepted_scopes: ReadOnly[_StringList]
     required_scopes: ReadOnly[_StringList]
@@ -2885,6 +2890,30 @@ class MCPServerManager:
         a LiteLLM_MCPServerTable row is always resolved to that row first."""
         return server_id in self.config_mcp_servers
 
+    @classmethod
+    def _validate_delegate_discovery(cls, config: MCPServerConfig, name: str) -> None:
+        url: Final = _mapping_value(config, "upstream_resource_metadata_url", None)
+        rewrite: Final = _mapping_value(config, "use_litellm_resource_url", False)
+        ttl: Final = _mapping_value(config, "resource_metadata_cache_ttl_seconds", None)
+        if url is None and rewrite is False and ttl is None:
+            return
+        error: Final = f"Invalid config for MCP server '{name}': "
+        if config.get("auth_type") != MCPAuth.oauth_delegate or config.get("dcr_bridge"):
+            raise ValueError(error + "custom resource metadata requires oauth_delegate without dcr_bridge.")
+        if type(rewrite) is not bool:
+            raise ValueError(error + "use_litellm_resource_url must be a boolean.")
+        if ttl is not None and (type(ttl) is not int or not 1 <= ttl <= 86400):
+            raise ValueError(error + "resource_metadata_cache_ttl_seconds must be an integer from 1 to 86400.")
+        if url is None:
+            return
+        if not isinstance(url, str) or not cls._is_same_authority_metadata_url(url, config.get("url", "")):
+            raise ValueError(error + "upstream_resource_metadata_url must share the MCP server's origin.")
+        if urlparse(url).username is not None or "#" in url:
+            raise ValueError(
+                error
+                + "upstream_resource_metadata_url must be a same-origin HTTP(S) URL without credentials or a fragment."
+            )
+
     async def load_servers_from_config(
         self,
         mcp_servers_config: dict[str, MCPServerConfig],
@@ -2969,6 +2998,8 @@ class MCPServerManager:
             )
             warn_if_mcp_stdio_blocked(server_name, server_config.get("transport"))
 
+            self._validate_delegate_discovery(server_config, server_name)
+            resource_metadata_url = server_config.get("upstream_resource_metadata_url")
             auth_type = server_config.get("auth_type", None)
             manual_issuer = _blank_to_none(server_config.get("issuer"))
             manual_authorization_url = _blank_to_none(server_config.get("authorization_url"))
@@ -2992,8 +3023,10 @@ class MCPServerManager:
                 manual_registration_url,
                 server_name or server_id,
             )
-            should_discover = _has_oauth_discovery_source(server_url, use_issuer_anchor) and (
-                is_discovery_auth_type or obo_needs_discovery
+            should_discover = (
+                resource_metadata_url is None
+                and _has_oauth_discovery_source(server_url, use_issuer_anchor)
+                and (is_discovery_auth_type or obo_needs_discovery)
             )
             config_oauth2_flow = server_config.get("oauth2_flow", None)
             needs_authorization_url = is_discovery_auth_type and config_oauth2_flow != "client_credentials"
@@ -3167,6 +3200,9 @@ class MCPServerManager:
                 oauth_passthrough=bool(server_config.get("oauth_passthrough", False)),
                 forward_client_meta=_config_forward_client_meta(server_config, server_name or server_id),
                 dcr_bridge=config_dcr_bridge,
+                upstream_resource_metadata_url=resource_metadata_url,
+                use_litellm_resource_url=server_config.get("use_litellm_resource_url", False),
+                resource_metadata_cache_ttl_seconds=server_config.get("resource_metadata_cache_ttl_seconds"),
                 accepted_audiences=config_accepted_audiences,
                 accepted_scopes=config_accepted_scopes,
                 required_scopes=config_required_scopes,
@@ -7988,8 +8024,8 @@ class MCPServerManager:
                 or self.oauth_discovery_slot(server.server_id) is not None
             ):
                 continue
-            if server.needs_user_oauth_token:
-                # Skip OAuth2 servers that rely on user-provided tokens
+            if server.needs_user_oauth_token or server.upstream_resource_metadata_url is not None:
+                # Tool discovery for these servers requires the caller's token.
                 continue
             try:
                 tools = await self.get_tools_from_server(server)

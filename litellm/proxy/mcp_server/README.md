@@ -50,3 +50,24 @@ general_settings:
 ```
 
 When enabled, LiteLLM accepts `x-litellm-team-id` values matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$` (1-255 ASCII characters; values outside this format are ignored) and writes the value into spend attribution metadata without overriding an authenticated LiteLLM `team_id` and without verifying team membership or granting team permissions. The caller's upstream bearer is forwarded unchanged.
+
+# Serve a delegated server's discovery document
+
+Use this YAML configuration when an MCP client checks that the protected resource matches the URL it called and the upstream accepts tokens issued for that gateway URL. Register the public LiteLLM MCP URL with your identity provider first. If the provider only accepts the upstream URL, leave `use_litellm_resource_url` off.
+
+```yaml
+mcp_servers:
+  docs:
+    url: https://tools.example.com/mcp?client_id=docs
+    transport: http
+    auth_type: oauth_delegate
+    upstream_resource_metadata_url: https://tools.example.com/.well-known/oauth-protected-resource/tools?client_id=docs
+    use_litellm_resource_url: true
+    resource_metadata_cache_ttl_seconds: 300
+```
+
+Configure one entry per client ID. These settings apply to `oauth_delegate` without `dcr_bridge`. The client supplies its LiteLLM key in `x-litellm-api-key`. With no upstream token, LiteLLM returns a 401 pointing to its own discovery endpoint. The client follows the original `authorization_servers` list and handles sign-in and token exchange. It retries with the upstream token in `Authorization` and the LiteLLM key in its separate header.
+
+An explicit metadata URL must have the same scheme, host, and port as the MCP server. It must serve public JSON directly, without redirects. Each worker fetches it on the first discovery request and caches the original document for 300 seconds by default. Choose a TTL from 1 to 86400 seconds. The first request after expiry fetches a fresh copy. An invalid or unavailable document returns 502 without falling back to another tenant's metadata. Negative results can be cached for up to 60 seconds.
+
+With `use_litellm_resource_url` enabled, LiteLLM changes only `resource` on each response to match the requested route, such as `/docs/mcp` or `/mcp/docs`. Omit the three settings to restore the default discovery and upstream resource URL.
