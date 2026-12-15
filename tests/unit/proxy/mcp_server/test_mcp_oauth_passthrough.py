@@ -9,6 +9,7 @@ Covers:
 
 import asyncio
 import time
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -631,10 +632,10 @@ async def test_delegate_configured_metadata_is_lazy_and_rewrites_only_the_reques
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.proxy.mcp_server import mcp_server_manager
 
-    manager = config_only_mcp_manager_factory()
+    manager: Final = config_only_mcp_manager_factory()
     manager._oauth_discovery_on_startup = on_startup
-    metadata_url = "https://upstream.example.com/.well-known/oauth-protected-resource/tools?client_id=a%2Bb&scope=read%20docs&flag=&scope=write"
-    config = {
+    metadata_url: Final = "https://upstream.example.com/.well-known/oauth-protected-resource/tools?client_id=a%2Bb&scope=read%20docs&flag=&scope=write"
+    config: Final = {
         "url": "https://upstream.example.com/tools/mcp?client_id=a%2Bb",
         "auth_type": "oauth_delegate",
         "transport": "http",
@@ -642,22 +643,22 @@ async def test_delegate_configured_metadata_is_lazy_and_rewrites_only_the_reques
         "use_litellm_resource_url": True,
         "resource_metadata_cache_ttl_seconds": 20,
     }
-    payload = {
+    payload: Final = {
         "resource": config["url"],
         "authorization_servers": [issuer],
         "scopes_supported": ["read"],
         "extension": {"value": 42},
     }
-    updated = {**payload, "scopes_supported": ["write"]}
-    requests = []
+    updated: Final = {**payload, "scopes_supported": ["write"]}
+    requests: Final[list[str]] = []
 
-    async def upstream(request):
+    async def upstream(request: httpx.Request) -> httpx.Response:
         requests.append(str(request.url))
         await asyncio.sleep(0)
         return httpx.Response(200, json=payload if len(requests) == 1 else updated)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http_client:
-        client = AsyncHTTPHandler(client=http_client)
+        client: Final = AsyncHTTPHandler(client=http_client)
         with (
             patch.object(mcp_server_manager, "global_mcp_server_manager", manager),
             patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=client),
@@ -680,10 +681,10 @@ async def test_delegate_configured_metadata_is_lazy_and_rewrites_only_the_reques
 
             for i in range(discoverable_endpoints._OAUTH_METADATA_CACHE_MAX_SIZE):
                 _OAUTH_METADATA_CACHE[(str(i), "other")] = (400, payload)
-            results = await asyncio.gather(*(read(i % 2 == 0) for i in range(16)))
+            results: Final = await asyncio.gather(*(read(i % 2 == 0) for i in range(16)))
             assert len(_OAUTH_METADATA_CACHE) == discoverable_endpoints._OAUTH_METADATA_CACHE_MAX_SIZE
             for index, result in enumerate(results):
-                path = "mcp/docs" if index % 2 == 0 else "docs/mcp"
+                path: Final = "mcp/docs" if index % 2 == 0 else "docs/mcp"
                 assert result == {**payload, "resource": f"https://gateway.example.com/{path}"}
             assert requests == [metadata_url]
             clock.time.return_value = 119
@@ -696,14 +697,21 @@ async def test_delegate_configured_metadata_is_lazy_and_rewrites_only_the_reques
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
-    [httpx.Response(404), httpx.Response(302), httpx.Response(200, text="invalid"), httpx.Response(200, json={})],
+    [
+        httpx.Response(404),
+        httpx.Response(302),
+        httpx.Response(200, text="invalid"),
+        httpx.Response(200, json={}),
+        httpx.ReadTimeout("timeout"),
+        httpx.ConnectError("unavailable"),
+    ],
 )
 async def test_configured_metadata_url_is_authoritative_and_isolates_clients(failure, config_only_mcp_manager_factory):
     from litellm.proxy.mcp_server import mcp_server_manager
 
-    manager = config_only_mcp_manager_factory()
-    config = {"url": "https://upstream.example.com/mcp", "auth_type": "oauth_delegate", "transport": "http"}
-    endpoint = "https://upstream.example.com/.well-known/oauth-protected-resource?client_id="
+    manager: Final = config_only_mcp_manager_factory()
+    config: Final = {"url": "https://upstream.example.com/mcp", "auth_type": "oauth_delegate", "transport": "http"}
+    endpoint: Final = "https://upstream.example.com/.well-known/oauth-protected-resource?client_id="
     payload, client = _make_upstream_metadata_client()
     client.get_with_response_limit = AsyncMock(side_effect=[failure, httpx.Response(200, json=payload)])
     with (
@@ -711,12 +719,15 @@ async def test_configured_metadata_url_is_authoritative_and_isolates_clients(fai
         patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=client),
     ):
         await manager.load_servers_from_config({"docs": {**config, "upstream_resource_metadata_url": endpoint + "a"}})
-        with pytest.raises(HTTPException) as error:
-            await _build_oauth_protected_resource_response(_make_request(), "docs", True)
-        assert error.value.status_code == 502
+        failures: Final = await asyncio.gather(
+            *(_build_oauth_protected_resource_response(_make_request(), "docs", True) for _ in range(8)),
+            return_exceptions=True,
+        )
+        assert all(isinstance(error, HTTPException) and error.status_code == 502 for error in failures)
+        client.get_with_response_limit.assert_awaited_once()
         await manager.load_servers_from_config({"docs": {**config, "upstream_resource_metadata_url": endpoint + "b"}})
         assert await _build_oauth_protected_resource_response(_make_request(), "docs", True) == payload
-        calls = client.get_with_response_limit.await_args_list
+        calls: Final = client.get_with_response_limit.await_args_list
         assert [call.args[0] for call in calls] == [endpoint + "a", endpoint + "b"]
         assert all(call.kwargs["follow_redirects"] is False for call in calls)
 
@@ -738,7 +749,7 @@ async def test_configured_metadata_url_is_authoritative_and_isolates_clients(fai
 async def test_invalid_delegate_discovery_settings_are_rejected(invalid):
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 
-    config = {
+    config: Final = {
         "url": "https://upstream.example.com/mcp",
         "transport": "http",
         "auth_type": "oauth_delegate",
@@ -747,3 +758,65 @@ async def test_invalid_delegate_discovery_settings_are_rejected(invalid):
     }
     with pytest.raises(ValueError, match="docs"):
         await MCPServerManager().load_servers_from_config({"docs": config})
+
+
+@pytest.mark.asyncio
+async def test_delegate_browser_sign_in_discovers_endpoints_only_when_needed(config_only_mcp_manager_factory):
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    manager: Final = config_only_mcp_manager_factory()
+    url: Final = "https://upstream.example.com/mcp"
+    issuer: Final = "https://identity.example.com/tenant"
+    config: Final = {
+        "url": url,
+        "auth_type": "oauth_delegate",
+        "transport": "http",
+        "upstream_resource_metadata_url": url + "/metadata?client_id=docs",
+    }
+    document: Final = {"resource": url, "authorization_servers": [issuer], "scopes_supported": ["read"]}
+    metadata: Final = mcp_server_manager.MCPOAuthMetadata(
+        authorization_url=issuer + "/authorize", token_url=issuer + "/token", registration_url=issuer + "/register"
+    )
+    with (
+        patch.object(mcp_server_manager, "global_mcp_server_manager", manager),
+        patch.object(discoverable_endpoints, "fetch_upstream_oauth_protected_resource", return_value=document) as fetch,
+        patch.object(manager, "_fetch_authorization_server_metadata", return_value=metadata) as discover,
+        patch.object(discoverable_endpoints, "mint_ephemeral_dcr_client", return_value=None) as mint,
+        patch.object(discoverable_endpoints, "validate_trusted_redirect_uri"),
+    ):
+        await manager.load_servers_from_config({"docs": config})
+        server: Final = next(iter(manager.config_mcp_servers.values()))
+        await manager.ensure_oauth_metadata_discovered(server)
+        await asyncio.sleep(0)
+        fetch.assert_not_awaited()
+        await discoverable_endpoints.resolve_ephemeral_dcr_client(
+            _make_request(), server, "a" * 43, "S256", "https://gateway.example.com/callback"
+        )
+        resolved: Final = mint.await_args.args[1]
+        assert resolved.effective_authorization_url == issuer + "/authorize"
+        assert resolved.effective_registration_url == issuer + "/register"
+        assert resolved.effective_token_url == issuer + "/token"
+        assert list(resolved.scopes) == ["read"]
+        fetch.assert_awaited_once()
+        discover.assert_awaited_once_with([issuer], url)
+
+
+@pytest.mark.asyncio
+async def test_default_discovery_preserves_warm_successes_when_cache_is_full():
+    server: Final = MCPServer(
+        server_id="other",
+        name="other",
+        server_name="other",
+        url="https://upstream.example.com",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth_delegate,
+    )
+    expiry: Final = time.time() + 300
+    for i in range(discoverable_endpoints._OAUTH_METADATA_CACHE_MAX_SIZE):
+        _OAUTH_METADATA_CACHE[(str(i), "warm")] = (expiry, {"resource": "https://upstream.example.com"})
+    client: Final = MagicMock()
+    client.get = AsyncMock(return_value=httpx.Response(404))
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=client):
+        assert await discoverable_endpoints.fetch_upstream_oauth_protected_resource(server) is None
+    assert len(_OAUTH_METADATA_CACHE) == discoverable_endpoints._OAUTH_METADATA_CACHE_MAX_SIZE
+    assert all(payload is not None for _, payload in _OAUTH_METADATA_CACHE.values())

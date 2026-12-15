@@ -172,7 +172,7 @@ router: Final = APIRouter(
 )
 
 
-def _prune_oauth_metadata_cache(now: float | None = None, *, reserve_slot: bool = False) -> None:
+def _prune_oauth_metadata_cache(now: float | None = None, *, keep: tuple[str, str] | None = None) -> None:
     now = now if now is not None else time.time()
     expired_cache_keys: Final = [
         cache_key for cache_key, (expires_at, _payload) in _OAUTH_METADATA_CACHE.items() if expires_at <= now
@@ -180,12 +180,11 @@ def _prune_oauth_metadata_cache(now: float | None = None, *, reserve_slot: bool 
     for cache_key in expired_cache_keys:
         _OAUTH_METADATA_CACHE.pop(cache_key, None)
 
-    capacity: Final = _OAUTH_METADATA_CACHE_MAX_SIZE - int(reserve_slot)
-    if len(_OAUTH_METADATA_CACHE) > capacity:
-        overflow: Final = len(_OAUTH_METADATA_CACHE) - capacity
+    if len(_OAUTH_METADATA_CACHE) > _OAUTH_METADATA_CACHE_MAX_SIZE:
+        overflow: Final = len(_OAUTH_METADATA_CACHE) - _OAUTH_METADATA_CACHE_MAX_SIZE
         cache_keys_by_expiry: Final = sorted(
             _OAUTH_METADATA_CACHE,
-            key=lambda cache_key: _OAUTH_METADATA_CACHE[cache_key][0],
+            key=lambda cache_key: (cache_key == keep, _OAUTH_METADATA_CACHE[cache_key][0]),
         )
         for cache_key in cache_keys_by_expiry[:overflow]:
             _OAUTH_METADATA_CACHE.pop(cache_key, None)
@@ -1128,7 +1127,7 @@ async def _server_with_oauth_endpoints(
         global_mcp_server_manager,
     )
 
-    if needed_endpoint(mcp_server) is None:
+    if needed_endpoint(mcp_server) is None and not mcp_server.upstream_resource_metadata_url:
         return await global_mcp_server_manager.ensure_oauth_metadata_discovered(mcp_server)
     return await global_mcp_server_manager.ensure_oauth_metadata_discovered(mcp_server, needed_endpoint=needed_endpoint)
 
@@ -2538,14 +2537,19 @@ async def resolve_ephemeral_dcr_client(
     usable to generate orphan IdP clients)."""
     if not (mcp_server.is_true_passthrough or (mcp_server.is_oauth_delegate and not mcp_server.is_dcr_bridge)):
         return None
-    if mcp_server.effective_authorization_url is None:
+    resolved: Final = (
+        await _server_with_oauth_endpoints(mcp_server, _register_flow_needed_endpoint)
+        if mcp_server.upstream_resource_metadata_url
+        else mcp_server
+    )
+    if resolved.effective_authorization_url is None:
         raise HTTPException(
             status_code=400,
             detail="MCP server authorization url is not set",
         )
     _require_s256_pkce(code_challenge, code_challenge_method)
     validate_trusted_redirect_uri(request, redirect_uri)
-    return await mint_ephemeral_dcr_client(request, mcp_server)
+    return await mint_ephemeral_dcr_client(request, resolved)
 
 
 def _register_flow_needed_endpoint(mcp_server: MCPServer) -> str | None:
@@ -3312,19 +3316,19 @@ _RESOURCE_DOCUMENT: Final = TypeAdapter(dict[str, object])
 
 async def _fetch_configured_resource_metadata(url: str) -> Mapping[str, object] | None:
     client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
-    response: Final = await client.get_with_response_limit(
-        url,
-        headers=httpx.Headers({"Accept": "application/json"}),
-        follow_redirects=False,
-        timeout=httpx.Timeout(MCP_METADATA_TIMEOUT),
-        max_bytes=1024 * 1024,
-    )
-    if response.status_code != 200:
-        return None
     try:
+        response: Final = await client.get_with_response_limit(
+            url,
+            headers=httpx.Headers({"Accept": "application/json"}),
+            follow_redirects=False,
+            timeout=httpx.Timeout(MCP_METADATA_TIMEOUT),
+            max_bytes=1024 * 1024,
+        )
+        if response.status_code != 200:
+            return None
         document: Final = _RESOURCE_DOCUMENT.validate_python(response.json())
         ProtectedResourceMetadata.model_validate(document)
-    except ValueError:
+    except (ValueError, httpx.HTTPError):
         return None
     return document
 
@@ -3369,9 +3373,10 @@ async def fetch_upstream_oauth_protected_resource(
             if _OAUTH_METADATA_GENERATIONS.get(mcp_server.server_id, 0) != generation:
                 return
             stored_at: Final = time.time()
-            # Evict before inserting so a short TTL cannot evict its own freshly fetched document.
-            _prune_oauth_metadata_cache(stored_at, reserve_slot=True)
             _OAUTH_METADATA_CACHE[cache_key] = (stored_at + ttl_seconds, payload)
+            # A custom short TTL must not evict its own result before waiters read it.
+            custom: Final = metadata_url is not None or mcp_server.resource_metadata_cache_ttl_seconds is not None
+            _prune_oauth_metadata_cache(stored_at, keep=cache_key if custom else None)
 
         ttl: Final = mcp_server.resource_metadata_cache_ttl_seconds or _OAUTH_METADATA_CACHE_TTL_SECONDS
         negative_ttl: Final = min(ttl, _OAUTH_METADATA_NEGATIVE_CACHE_TTL_SECONDS)

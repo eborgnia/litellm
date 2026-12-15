@@ -386,8 +386,6 @@ def _requires_oauth_discovery(
     use_issuer_anchor: bool,
     server: MCPServer,
 ) -> bool:
-    if server.upstream_resource_metadata_url is not None:
-        return False
     return _has_oauth_discovery_source(server_url, use_issuer_anchor) and oauth_endpoints_unresolved(server)
 
 
@@ -2403,6 +2401,23 @@ class MCPServerManager:
     def _registered_server(self, server: MCPServer) -> MCPServer:
         return self.registry.get(server.server_id) or self.config_mcp_servers.get(server.server_id) or server
 
+    async def _discover_delegate_endpoints(self, server: MCPServer) -> MCPOAuthMetadata | None:
+        from litellm.proxy.mcp_server.discoverable_endpoints import (  # noqa: PLC0415  # circular import
+            fetch_upstream_oauth_protected_resource,
+        )
+
+        document: Final = await fetch_upstream_oauth_protected_resource(server)
+        if document is None:
+            return None
+        issuers: Final = TypeAdapter(list[str]).validate_python(document.get("authorization_servers"))
+        metadata: Final = await (
+            self._fetch_single_authorization_server_metadata(server.issuer, server.issuer, require_issuer=server.issuer)
+            if server.issuer
+            else self._fetch_authorization_server_metadata(issuers, server.url or "")
+        )
+        scopes: Final = self._extract_scopes(document.get("scopes_supported"))
+        return metadata.model_copy(update={"scopes": scopes}) if metadata and scopes else metadata
+
     async def _discover_oauth_metadata_for_server(self, server: MCPServer) -> MCPOAuthMetadata | None:
         manual_issuer: Final = _blank_to_none(server.issuer)
         manual_authorization_url: Final = _blank_to_none(server.authorization_url)
@@ -2423,7 +2438,9 @@ class MCPServerManager:
             manual_token_url=manual_token_url,
         )
         metadata: Final = await (
-            self._fetch_issuer_anchored_oauth_metadata(manual_issuer, server.url)
+            self._discover_delegate_endpoints(server)
+            if server.upstream_resource_metadata_url
+            else self._fetch_issuer_anchored_oauth_metadata(manual_issuer, server.url)
             if use_issuer_anchor and manual_issuer is not None
             else self._descovery_metadata(
                 server_url=server.url or "",
@@ -2617,7 +2634,8 @@ class MCPServerManager:
         Args:
             server: The registered MCP server to warm metadata for.
         """
-        self._get_or_start_oauth_discovery_task(server)
+        if server.upstream_resource_metadata_url is None:
+            self._get_or_start_oauth_discovery_task(server)
 
     def prime_oauth_metadata_discovery_for_servers(self, servers: Sequence[MCPServer]) -> None:
         for server in servers:
@@ -2638,7 +2656,8 @@ class MCPServerManager:
         needed_endpoint: Callable[[MCPServer], str | None] | None = None,
         _retry_stale: bool = True,
     ) -> MCPServer:
-        if server.uses_auth_profile:
+        # Client-side OAuth needs no gateway endpoint discovery, even on initialize.
+        if server.uses_auth_profile or (server.upstream_resource_metadata_url and needed_endpoint is None):
             self.catalog.assert_current(server)
             return server
         return await self.catalog.resolve_oauth_metadata(
@@ -2999,13 +3018,15 @@ class MCPServerManager:
             warn_if_mcp_stdio_blocked(server_name, server_config.get("transport"))
 
             self._validate_delegate_discovery(server_config, server_name)
-            resource_metadata_url = server_config.get("upstream_resource_metadata_url")
             auth_type = server_config.get("auth_type", None)
             manual_issuer = _blank_to_none(server_config.get("issuer"))
             manual_authorization_url = _blank_to_none(server_config.get("authorization_url"))
             manual_token_url = _blank_to_none(server_config.get("token_url"))
             manual_registration_url = _blank_to_none(server_config.get("registration_url"))
-            is_discovery_auth_type = resource_metadata_url is None and auth_type in UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES
+            is_discovery_auth_type = (
+                server_config.get("upstream_resource_metadata_url") is None
+                and auth_type in UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES
+            )
             obo_needs_discovery = self._obo_needs_endpoint_discovery(
                 auth_type,
                 server_config.get("token_exchange_endpoint"),
@@ -3198,7 +3219,7 @@ class MCPServerManager:
                 oauth_passthrough=bool(server_config.get("oauth_passthrough", False)),
                 forward_client_meta=_config_forward_client_meta(server_config, server_name or server_id),
                 dcr_bridge=config_dcr_bridge,
-                upstream_resource_metadata_url=resource_metadata_url,
+                upstream_resource_metadata_url=server_config.get("upstream_resource_metadata_url"),
                 use_litellm_resource_url=server_config.get("use_litellm_resource_url", False),
                 resource_metadata_cache_ttl_seconds=server_config.get("resource_metadata_cache_ttl_seconds"),
                 accepted_audiences=config_accepted_audiences,
