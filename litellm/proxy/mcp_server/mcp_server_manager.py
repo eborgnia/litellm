@@ -3005,7 +3005,7 @@ class MCPServerManager:
             manual_authorization_url = _blank_to_none(server_config.get("authorization_url"))
             manual_token_url = _blank_to_none(server_config.get("token_url"))
             manual_registration_url = _blank_to_none(server_config.get("registration_url"))
-            is_discovery_auth_type = auth_type in UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES
+            is_discovery_auth_type = resource_metadata_url is None and auth_type in UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES
             obo_needs_discovery = self._obo_needs_endpoint_discovery(
                 auth_type,
                 server_config.get("token_exchange_endpoint"),
@@ -3023,10 +3023,8 @@ class MCPServerManager:
                 manual_registration_url,
                 server_name or server_id,
             )
-            should_discover = (
-                resource_metadata_url is None
-                and _has_oauth_discovery_source(server_url, use_issuer_anchor)
-                and (is_discovery_auth_type or obo_needs_discovery)
+            should_discover = _has_oauth_discovery_source(server_url, use_issuer_anchor) and (
+                is_discovery_auth_type or obo_needs_discovery
             )
             config_oauth2_flow = server_config.get("oauth2_flow", None)
             needs_authorization_url = is_discovery_auth_type and config_oauth2_flow != "client_credentials"

@@ -3311,8 +3311,11 @@ _RESOURCE_DOCUMENT: Final = TypeAdapter(dict[str, object])
 
 async def _fetch_configured_resource_metadata(url: str) -> Mapping[str, object] | None:
     client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
+    # The HTTP handler collapses repeated and blank values when it extracts a query from the URL.
+    endpoint, _, query = url.partition("?")
     response: Final = await client.get(
-        url,
+        endpoint,
+        params=query,
         headers={"Accept": "application/json"},
         follow_redirects=False,
         timeout=MCP_METADATA_TIMEOUT,
