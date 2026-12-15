@@ -172,7 +172,7 @@ router: Final = APIRouter(
 )
 
 
-def _prune_oauth_metadata_cache(now: float | None = None) -> None:
+def _prune_oauth_metadata_cache(now: float | None = None, *, reserve_slot: bool = False) -> None:
     now = now if now is not None else time.time()
     expired_cache_keys: Final = [
         cache_key for cache_key, (expires_at, _payload) in _OAUTH_METADATA_CACHE.items() if expires_at <= now
@@ -180,8 +180,9 @@ def _prune_oauth_metadata_cache(now: float | None = None) -> None:
     for cache_key in expired_cache_keys:
         _OAUTH_METADATA_CACHE.pop(cache_key, None)
 
-    if len(_OAUTH_METADATA_CACHE) > _OAUTH_METADATA_CACHE_MAX_SIZE:
-        overflow: Final = len(_OAUTH_METADATA_CACHE) - _OAUTH_METADATA_CACHE_MAX_SIZE
+    capacity: Final = _OAUTH_METADATA_CACHE_MAX_SIZE - int(reserve_slot)
+    if len(_OAUTH_METADATA_CACHE) > capacity:
+        overflow: Final = len(_OAUTH_METADATA_CACHE) - capacity
         cache_keys_by_expiry: Final = sorted(
             _OAUTH_METADATA_CACHE,
             key=lambda cache_key: _OAUTH_METADATA_CACHE[cache_key][0],
@@ -3311,15 +3312,12 @@ _RESOURCE_DOCUMENT: Final = TypeAdapter(dict[str, object])
 
 async def _fetch_configured_resource_metadata(url: str) -> Mapping[str, object] | None:
     client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
-    # The HTTP handler collapses repeated and blank values when it extracts a query from the URL.
-    endpoint, _, query = url.partition("?")
-    response: Final = await client.get(
-        endpoint,
-        params=query,
-        headers={"Accept": "application/json"},
+    response: Final = await client.get_with_response_limit(
+        url,
+        headers=httpx.Headers({"Accept": "application/json"}),
         follow_redirects=False,
-        timeout=MCP_METADATA_TIMEOUT,
-        max_response_bytes=1024 * 1024,
+        timeout=httpx.Timeout(MCP_METADATA_TIMEOUT),
+        max_bytes=1024 * 1024,
     )
     if response.status_code != 200:
         return None
@@ -3371,8 +3369,9 @@ async def fetch_upstream_oauth_protected_resource(
             if _OAUTH_METADATA_GENERATIONS.get(mcp_server.server_id, 0) != generation:
                 return
             stored_at: Final = time.time()
+            # Evict before inserting so a short TTL cannot evict its own freshly fetched document.
+            _prune_oauth_metadata_cache(stored_at, reserve_slot=True)
             _OAUTH_METADATA_CACHE[cache_key] = (stored_at + ttl_seconds, payload)
-            _prune_oauth_metadata_cache(stored_at)
 
         ttl: Final = mcp_server.resource_metadata_cache_ttl_seconds or _OAUTH_METADATA_CACHE_TTL_SECONDS
         negative_ttl: Final = min(ttl, _OAUTH_METADATA_NEGATIVE_CACHE_TTL_SECONDS)

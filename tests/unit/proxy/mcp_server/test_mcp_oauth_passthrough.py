@@ -633,7 +633,7 @@ async def test_delegate_configured_metadata_is_lazy_and_rewrites_only_the_reques
 
     manager = config_only_mcp_manager_factory()
     manager._oauth_discovery_on_startup = on_startup
-    metadata_url = "https://upstream.example.com/.well-known/oauth-protected-resource/tools?client_id=a%2Bb&scope=read&scope=write&flag="
+    metadata_url = "https://upstream.example.com/.well-known/oauth-protected-resource/tools?client_id=a%2Bb&scope=read%20docs&flag=&scope=write"
     config = {
         "url": "https://upstream.example.com/tools/mcp?client_id=a%2Bb",
         "auth_type": "oauth_delegate",
@@ -678,7 +678,10 @@ async def test_delegate_configured_metadata_is_lazy_and_rewrites_only_the_reques
             async def read(standard: bool):
                 return await _build_oauth_protected_resource_response(_make_request(), "docs", standard)
 
+            for i in range(discoverable_endpoints._OAUTH_METADATA_CACHE_MAX_SIZE):
+                _OAUTH_METADATA_CACHE[(str(i), "other")] = (400, payload)
             results = await asyncio.gather(*(read(i % 2 == 0) for i in range(16)))
+            assert len(_OAUTH_METADATA_CACHE) == discoverable_endpoints._OAUTH_METADATA_CACHE_MAX_SIZE
             for index, result in enumerate(results):
                 path = "mcp/docs" if index % 2 == 0 else "docs/mcp"
                 assert result == {**payload, "resource": f"https://gateway.example.com/{path}"}
@@ -702,7 +705,7 @@ async def test_configured_metadata_url_is_authoritative_and_isolates_clients(fai
     config = {"url": "https://upstream.example.com/mcp", "auth_type": "oauth_delegate", "transport": "http"}
     endpoint = "https://upstream.example.com/.well-known/oauth-protected-resource?client_id="
     payload, client = _make_upstream_metadata_client()
-    client.get.side_effect = [failure, httpx.Response(200, json=payload)]
+    client.get_with_response_limit = AsyncMock(side_effect=[failure, httpx.Response(200, json=payload)])
     with (
         patch.object(mcp_server_manager, "global_mcp_server_manager", manager),
         patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=client),
@@ -713,8 +716,9 @@ async def test_configured_metadata_url_is_authoritative_and_isolates_clients(fai
         assert error.value.status_code == 502
         await manager.load_servers_from_config({"docs": {**config, "upstream_resource_metadata_url": endpoint + "b"}})
         assert await _build_oauth_protected_resource_response(_make_request(), "docs", True) == payload
-        assert [call.kwargs["params"] for call in client.get.await_args_list] == ["client_id=a", "client_id=b"]
-        assert all(call.kwargs["follow_redirects"] is False for call in client.get.await_args_list)
+        calls = client.get_with_response_limit.await_args_list
+        assert [call.args[0] for call in calls] == [endpoint + "a", endpoint + "b"]
+        assert all(call.kwargs["follow_redirects"] is False for call in calls)
 
 
 @pytest.mark.asyncio
